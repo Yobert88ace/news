@@ -6,8 +6,18 @@
   const toast = document.getElementById('toast');
   const linkPanel = document.getElementById('link-panel');
   const baseTitle = '现场回看 · @Yobert88ace';
-  const initialDescription = document.querySelector('meta[name="description"]')?.content || '';
+  const initialDescription = '跟着现场画面看新闻细节。@Yobert88ace 的视频回看与原始来源。';
   const state = { showAll: location.hash === '#video-library', filter: '全部', query: '' };
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  const parking = document.createElement('div');
+  parking.hidden = true;
+  parking.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(parking);
+  let mediaVideo = null;
+  let mediaClipId = null;
+  let loadingTimer = null;
+  let frameFallbackTimer = null;
+  let homeSnapshot = null;
   const icons = {
     play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7.5 4.8a1.4 1.4 0 0 1 2.1-1.2l11 7.2a1.4 1.4 0 0 1 0 2.4l-11 7.2a1.4 1.4 0 0 1-2.1-1.2V4.8Z"/></svg>',
     share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3m-4 4 4-4 4 4M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>',
@@ -68,9 +78,26 @@
     return new URL(location.href).searchParams.get('v');
   }
 
+  function posterImg(clip, alt, featured = false) {
+    const preview = window.SCENE_POSTER_ID === clip.id ? window.SCENE_POSTER_LQ : '';
+    return `<img src="${esc(preview || clip.poster)}" ${preview ? `data-full-src="${esc(clip.poster)}"` : ''} alt="${esc(alt)}" loading="${featured ? 'eager' : 'lazy'}" ${featured ? 'fetchpriority="high"' : ''}>`;
+  }
+
+  function enhancePreview() {
+    app.querySelectorAll('img[data-full-src]').forEach(image => {
+      const full = new Image();
+      const swap = () => { if (image.isConnected) image.src = full.src; };
+      full.onload = () => {
+        if (full.decode) full.decode().then(swap, swap);
+        else swap();
+      };
+      full.src = image.dataset.fullSrc;
+    });
+  }
+
   function tile(clip, featured = false) {
     return `<button class="media-tile" type="button" data-open="${esc(clip.id)}" aria-label="播放 ${esc(clip.title)}">
-      <img src="${esc(clip.poster)}" alt="${esc(clip.title)}视频画面" loading="${featured ? 'eager' : 'lazy'}" ${featured ? 'fetchpriority="high"' : ''}>
+      ${posterImg(clip, `${clip.title}视频画面`, featured)}
       <span class="play-disk">${icons.play}</span><span class="duration">${icons.play}<span>${duration(clip.duration)}</span></span>
     </button>`;
   }
@@ -165,7 +192,122 @@
     document.querySelectorAll('.filter').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.filter === state.filter)));
   }
 
+  function conservativeConnection() {
+    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    return Boolean(connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType || ''));
+  }
+
+  function mediaURL(clip) {
+    const version = window.SCENE_MEDIA_VERSION?.[clip.id];
+    return version ? `${clip.video}?v=${encodeURIComponent(version)}` : clip.video;
+  }
+
+  function parkVideo() {
+    clearTimeout(loadingTimer);
+    clearTimeout(frameFallbackTimer);
+    if (mediaVideo) {
+      mediaVideo.pause();
+      mediaVideo.removeAttribute('id');
+      parking.appendChild(mediaVideo);
+    }
+  }
+
+  function releaseVideo() {
+    if (!mediaVideo) return;
+    clearTimeout(loadingTimer);
+    clearTimeout(frameFallbackTimer);
+    const old = mediaVideo;
+    mediaVideo = null;
+    mediaClipId = null;
+    old.pause();
+    old.removeAttribute('src');
+    old.load();
+    old.remove();
+  }
+
+  function updateMediaUI(video) {
+    if (video !== mediaVideo || video !== document.getElementById('clip-video')) return;
+    const cover = document.getElementById('video-cover');
+    const error = document.getElementById('video-error');
+    const buffering = document.getElementById('video-buffering');
+    if (!cover || !error || !buffering) return;
+    if (video.error) {
+      clearTimeout(loadingTimer);
+      cover.hidden = true;
+      error.hidden = false;
+      buffering.hidden = true;
+      return;
+    }
+    error.hidden = true;
+    if (video.dataset.frame === 'true' && !video.paused && video.readyState >= 2 && !video.seeking) {
+      clearTimeout(loadingTimer);
+      cover.classList.remove('loading');
+      cover.hidden = true;
+      buffering.hidden = true;
+      return;
+    }
+    if (video.dataset.frame === 'true' && !video.ended) {
+      cover.hidden = true;
+      buffering.hidden = video.paused;
+      return;
+    }
+    buffering.hidden = true;
+    cover.hidden = false;
+  }
+
+  function prepareVideo(clip, detail = false) {
+    if (!clip) return null;
+    if (mediaVideo && mediaClipId === clip.id) {
+      if (detail && !conservativeConnection()) mediaVideo.preload = 'auto';
+      return mediaVideo;
+    }
+    releaseVideo();
+    const video = document.createElement('video');
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = conservativeConnection() ? (detail ? 'metadata' : 'none') : (detail ? 'auto' : 'metadata');
+    video.poster = clip.poster;
+    video.setAttribute('aria-label', clip.title);
+    video.src = mediaURL(clip);
+    if (clip.captions) {
+      const track = document.createElement('track');
+      track.kind = 'subtitles';
+      track.src = clip.captions;
+      track.srclang = 'zh';
+      track.label = '中文看点';
+      track.default = true;
+      video.appendChild(track);
+    }
+    mediaVideo = video;
+    mediaClipId = clip.id;
+    parking.appendChild(video);
+    ['playing', 'waiting', 'stalled', 'seeked', 'pause', 'ended', 'error'].forEach(name => video.addEventListener(name, () => {
+      if (video !== mediaVideo) return;
+      if (name === 'playing') {
+        video.dataset.played = 'true';
+        if (video.requestVideoFrameCallback) {
+          video.requestVideoFrameCallback(() => {
+            if (video !== mediaVideo) return;
+            clearTimeout(frameFallbackTimer);
+            video.dataset.frame = 'true';
+            updateMediaUI(video);
+          });
+          frameFallbackTimer = setTimeout(() => {
+            if (video !== mediaVideo || video.parentElement?.id !== 'video-holder' || video.paused || video.readyState < 2) return;
+            video.dataset.frame = 'true';
+            updateMediaUI(video);
+          }, 180);
+        } else video.dataset.frame = 'true';
+      }
+      if (name === 'ended') { video.dataset.played = 'false'; video.dataset.frame = 'false'; }
+      updateMediaUI(video);
+    }));
+    return video;
+  }
+
   function renderHome() {
+    if (mediaVideo?.parentElement?.id === 'video-holder') releaseVideo();
+    else parkVideo();
     setMeta(null);
     setNav(state.showAll ? 'library' : (location.hash === '#about' ? 'about' : 'home'));
     const focus = clips[0];
@@ -190,9 +332,12 @@
     </section>
     <section class="about" id="about" aria-labelledby="about-title"><div><span class="eyebrow">ABOUT</span><h2 id="about-title">关于现场回看</h2></div><div class="about-copy"><p>我从公开录像里挑出值得再看的现场细节，保留前后语境，写下画面里可核对的动作与原声。</p><p>由 <a href="https://x.com/Yobert88ace" target="_blank" rel="noopener noreferrer">@Yobert88ace</a> 整理。视频页附有完整原片和时间码，方便你回到发布方核对。本站为独立整理页面。</p></div></section>`;
     renderLibraryItems();
+    enhancePreview();
+    if (!state.showAll && location.hash !== '#video-library') prepareVideo(focus);
   }
 
   function renderWatch(clip) {
+    parkVideo();
     if (!clip) {
       setMeta(null);
       setNav('home');
@@ -207,39 +352,56 @@
     app.innerHTML = `<article class="watch">
       <a class="back-link" href="${esc(homeURL('#video-library'))}" data-library>${icons.back}返回视频库</a>
       <div class="watch-layout"><div class="video-stage" id="video-stage">
-        <video id="clip-video" src="${esc(clip.video)}" poster="${esc(clip.poster)}" controls playsinline preload="none" aria-label="${esc(clip.title)}">${clip.captions ? `<track kind="subtitles" src="${esc(clip.captions)}" srclang="zh" label="中文看点" default>` : ''}您的浏览器不支持视频播放。</video>
-        <button type="button" class="video-cover" id="video-cover" aria-label="播放 ${esc(clip.title)}"><img src="${esc(clip.poster)}" alt=""><span class="play-disk">${icons.play}</span></button>
-        <div class="video-error" id="video-error" hidden><strong>视频暂时无法播放</strong><span>请检查网络连接，或打开原始来源观看完整画面。</span>${source ? `<a href="${esc(source)}" target="_blank" rel="noopener noreferrer">打开原始来源</a>` : ''}</div>
+        <div id="video-holder" class="video-holder"></div>
+        <button type="button" class="video-cover" id="video-cover" aria-label="播放 ${esc(clip.title)}">${posterImg(clip, '', true)}<span class="play-disk">${icons.play}</span><span class="video-loading-text">正在缓冲视频…</span></button>
+        <div class="video-buffering" id="video-buffering" role="status" hidden>正在缓冲视频…</div>
+        <div class="video-error" id="video-error" hidden><strong>视频暂时无法播放</strong><span>请检查网络连接，或打开原始来源观看完整画面。</span><button type="button" data-retry>重试播放</button>${source ? `<a href="${esc(source)}" target="_blank" rel="noopener noreferrer">打开原始来源</a>` : ''}</div>
       </div>
       <div class="watch-side"><header class="watch-header"><div class="watch-meta">${esc(clip.category || '新闻现场')} <span aria-hidden="true">·</span> ${esc(clip.event || '')} <span aria-hidden="true">·</span> <time datetime="${esc(clip.date)}">${esc(clip.date)}</time></div><h1>${titleMarkup(clip, true)}</h1></header><p class="watch-description">${esc(clip.summary || '')}</p>${clip.detail ? `<p class="watch-detail">${esc(clip.detail)}</p>` : ''}
       <div class="watch-actions">${moment !== null && clip.momentText ? `<button class="text-button" type="button" data-moment="${esc(moment)}">${icons.clock}${duration(moment)} · ${esc(clip.momentText)}</button>` : ''}<button class="text-button" type="button" data-copy="${esc(clip.id)}">${icons.share}复制链接</button><button class="text-button" type="button" data-share="${esc(clip.id)}">分享视频</button></div>
       <aside class="source-block"><span class="source-label">原始来源</span><strong class="source-name">${esc(clip.sourceName || '原始画面')}</strong>${source ? `<a class="source-open" href="${esc(source)}" target="_blank" rel="noopener noreferrer">点开完整原片</a>` : ''}<p>${clip.sourceDate || clip.date ? `${esc(clip.sourceName?.startsWith('白宫') ? '白宫发布于' : '来源发布于')} <time datetime="${esc(clip.sourceDate || clip.date)}">${esc(clip.sourceDate || clip.date)}</time><br>` : ''}${clip.timecode ? `原片时间码 ${esc(clip.timecode)}` : '原始时间码待补充'}${clip.duration ? `<br>片段 ${duration(clip.duration)}` : ''}</p></aside></div></div>
       ${more.length ? `<section class="watch-more" aria-labelledby="more-title"><h2 id="more-title">继续回看</h2><div class="grid">${more.map(card).join('')}</div></section>` : ''}
     </article>`;
-    const video = document.getElementById('clip-video');
-    const cover = document.getElementById('video-cover');
-    const error = document.getElementById('video-error');
-    video.addEventListener('play', () => { cover.hidden = true; error.hidden = true; });
-    video.addEventListener('ended', () => { cover.hidden = false; });
-    video.addEventListener('error', () => { cover.hidden = true; error.hidden = false; });
+    const video = prepareVideo(clip, true);
+    video.id = 'clip-video';
+    document.getElementById('video-holder').appendChild(video);
+    enhancePreview();
+    updateMediaUI(video);
   }
 
   function playCurrent() {
     const video = document.getElementById('clip-video');
     if (!video) return;
     const error = document.getElementById('video-error');
+    const cover = document.getElementById('video-cover');
     error.hidden = true;
+    const played = video.dataset.frame === 'true' && !video.ended;
+    cover.hidden = played;
+    cover.classList.remove('loading');
+    clearTimeout(loadingTimer);
+    loadingTimer = setTimeout(() => {
+      if (video !== document.getElementById('clip-video') || video.readyState >= 2) return;
+      if (played) document.getElementById('video-buffering').hidden = false;
+      else cover.classList.add('loading');
+    }, 180);
+    if (video.error) video.load();
     const started = video.play();
     if (started?.catch) started.catch(() => {
-      if (video.error) { document.getElementById('video-cover').hidden = true; error.hidden = false; }
+      if (video !== document.getElementById('clip-video')) return;
+      clearTimeout(loadingTimer);
+      cover.classList.remove('loading');
+      if (video.error) { cover.hidden = true; error.hidden = false; }
       else showToast('点按播放按钮或检查浏览器的自动播放设置');
     });
   }
 
-  function navigateToClip(clip, autoPlay = false) {
+  function navigateToClip(clip, autoPlay = false, fromLibrary = false) {
     if (!clip) return;
     if (linkPanel) linkPanel.hidden = true;
-    document.getElementById('clip-video')?.pause();
+    if (!requestedClipId()) {
+      homeSnapshot = { ...state, scrollY: window.scrollY, fromLibrary };
+      try { history.replaceState({ sceneHome: homeSnapshot }, '', location.href); } catch { /* file preview */ }
+    }
     try {
       history.pushState({ v: clip.id }, '', clipURL(clip));
     } catch {
@@ -254,19 +416,21 @@
 
   function navigateHome(hash = '', showAll = false) {
     if (linkPanel) linkPanel.hidden = true;
-    document.getElementById('clip-video')?.pause();
-    state.showAll = showAll;
-    state.filter = '全部';
-    state.query = '';
+    const saved = hash === '#video-library' && homeSnapshot?.fromLibrary ? homeSnapshot : null;
+    homeSnapshot = saved;
+    state.showAll = saved?.showAll ?? showAll;
+    state.filter = saved?.filter ?? '全部';
+    state.query = saved?.query ?? '';
     try {
-      history.pushState({}, '', homeURL(hash));
+      history.pushState({ sceneHome: saved || { ...state, scrollY: 0 } }, '', homeURL(hash));
     } catch {
       location.href = homeURL(hash);
       return;
     }
     renderHome();
-    if (hash) document.getElementById(hash.slice(1))?.scrollIntoView({ behavior: 'smooth' });
-    else window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (saved?.scrollY > 0) window.scrollTo(0, saved.scrollY);
+    else if (hash) document.getElementById(hash.slice(1))?.scrollIntoView();
+    else window.scrollTo(0, 0);
   }
 
   app.addEventListener('click', event => {
@@ -274,7 +438,7 @@
     if (open) {
       event.preventDefault();
       const clip = clips.find(item => item.id === open.dataset.open);
-      navigateToClip(clip, true);
+      navigateToClip(clip, true, Boolean(open.closest('#video-library')));
       return;
     }
     const share = event.target.closest('[data-share]');
@@ -319,11 +483,16 @@
     if (moment) {
       const video = document.getElementById('clip-video');
       if (!video) return;
-      video.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      const seek = () => { video.currentTime = Math.min(Number(moment.dataset.moment), Math.max(0, (video.duration || Number(moment.dataset.moment) + 1) - .1)); playCurrent(); };
+      video.scrollIntoView({ block: 'center' });
+      const seek = () => {
+        if (video !== document.getElementById('clip-video')) return;
+        video.currentTime = Math.min(Number(moment.dataset.moment), Math.max(0, (video.duration || Number(moment.dataset.moment) + 1) - .1));
+      };
       if (video.readyState >= 1) seek();
-      else { video.addEventListener('loadedmetadata', seek, { once: true }); video.load(); }
+      else video.addEventListener('loadedmetadata', seek, { once: true });
+      playCurrent();
     }
+    if (event.target.closest('[data-retry]')) playCurrent();
   });
 
   document.getElementById('link-close')?.addEventListener('click', () => { linkPanel.hidden = true; });
@@ -342,6 +511,32 @@
 
   app.addEventListener('click', event => {
     if (event.target.closest('#video-cover')) playCurrent();
+  });
+
+  let intentTimer = null;
+  app.addEventListener('pointerover', event => {
+    if (document.getElementById('clip-video') || conservativeConnection()) return;
+    const open = event.target.closest('[data-open]');
+    if (!open || open.contains(event.relatedTarget)) return;
+    clearTimeout(intentTimer);
+    intentTimer = setTimeout(() => {
+      if (!open.isConnected || document.getElementById('video-stage') || requestedClipId()) return;
+      prepareVideo(clips.find(item => item.id === open.dataset.open));
+    }, 130);
+  });
+  app.addEventListener('pointerout', event => {
+    const open = event.target.closest('[data-open]');
+    if (open && !open.contains(event.relatedTarget)) clearTimeout(intentTimer);
+  });
+  app.addEventListener('pointerdown', event => {
+    if (document.getElementById('clip-video')) return;
+    const open = event.target.closest('[data-open]');
+    if (open) prepareVideo(clips.find(item => item.id === open.dataset.open));
+  });
+  app.addEventListener('focusin', event => {
+    if (document.getElementById('clip-video')) return;
+    const open = event.target.closest('[data-open]');
+    if (open) prepareVideo(clips.find(item => item.id === open.dataset.open));
   });
 
   document.querySelectorAll('[data-nav], #brand-link, .footer-brand').forEach(link => link.addEventListener('click', event => {
@@ -368,16 +563,21 @@
     syncThemeButton();
   });
 
-  window.addEventListener('popstate', () => {
-    document.getElementById('clip-video')?.pause();
+  window.addEventListener('popstate', event => {
     const id = requestedClipId();
-    if (id) renderWatch(clips.find(clip => clip.id === id));
+    if (id) {
+      renderWatch(clips.find(clip => clip.id === id));
+      window.scrollTo(0, 0);
+    }
     else {
-      state.showAll = location.hash === '#video-library';
-      state.filter = '全部';
-      state.query = '';
+      const saved = event.state?.sceneHome;
+      state.showAll = saved?.showAll ?? (location.hash === '#video-library');
+      state.filter = saved?.filter ?? '全部';
+      state.query = saved?.query ?? '';
+      homeSnapshot = saved || null;
       renderHome();
-      if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+      if (Number.isFinite(saved?.scrollY)) window.scrollTo(0, saved.scrollY);
+      else if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
     }
   });
 
